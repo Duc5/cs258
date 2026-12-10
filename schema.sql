@@ -281,3 +281,121 @@ BEGIN
     END IF;
 END;
 $$;
+
+-- Revalidate the final state of every gig affected by a row change.
+CREATE FUNCTION check_gig_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    old_gigid INTEGER;
+    new_gigid INTEGER;
+    affected_gigid INTEGER;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        old_gigid := OLD.gigid;
+    END IF;
+
+    IF TG_OP <> 'DELETE' THEN
+        new_gigid := NEW.gigid;
+    END IF;
+
+    -- A moved row can affect both its original and its new gig.
+    FOR affected_gigid IN
+        SELECT DISTINCT id
+        FROM (VALUES (old_gigid), (new_gigid)) AS affected(id)
+        WHERE id IS NOT NULL
+    LOOP
+        IF TG_TABLE_NAME IN ('gig', 'act_gig') THEN
+            PERFORM validate_gig_schedule(affected_gigid);
+            PERFORM validate_act_travel(affected_gigid);
+            PERFORM validate_venue_schedule(affected_gigid);
+        END IF;
+
+        IF TG_TABLE_NAME IN ('gig', 'gig_ticket', 'ticket') THEN
+            PERFORM validate_gig_tickets(affected_gigid);
+        END IF;
+    END LOOP;
+
+    RETURN NULL;
+END;
+$$;
+
+-- A genre change can alter the curfew of every gig involving the act.
+CREATE FUNCTION check_act_genre_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    affected_gigid INTEGER;
+BEGIN
+    FOR affected_gigid IN
+        SELECT DISTINCT gigid
+        FROM act_gig
+        WHERE actid = NEW.actid
+    LOOP
+        PERFORM validate_gig_schedule(affected_gigid);
+    END LOOP;
+
+    RETURN NULL;
+END;
+$$;
+
+-- A capacity change can invalidate existing ticket sales.
+CREATE FUNCTION check_venue_capacity_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    affected_gigid INTEGER;
+BEGIN
+    FOR affected_gigid IN
+        SELECT gigid
+        FROM gig
+        WHERE venueid = NEW.venueid
+    LOOP
+        PERFORM validate_gig_tickets(affected_gigid);
+    END LOOP;
+
+    RETURN NULL;
+END;
+$$;
+
+-- Defer cross-table checks until multi-step operations are complete.
+CREATE CONSTRAINT TRIGGER check_gig_integrity
+AFTER INSERT OR UPDATE OR DELETE ON gig
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION check_gig_change();
+
+CREATE CONSTRAINT TRIGGER check_act_gig_integrity
+AFTER INSERT OR UPDATE OR DELETE ON act_gig
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION check_gig_change();
+
+CREATE CONSTRAINT TRIGGER check_gig_ticket_integrity
+AFTER INSERT OR UPDATE OR DELETE ON gig_ticket
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION check_gig_change();
+
+CREATE CONSTRAINT TRIGGER check_ticket_integrity
+AFTER INSERT OR UPDATE OR DELETE ON ticket
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION check_gig_change();
+
+CREATE CONSTRAINT TRIGGER check_act_genre_integrity
+AFTER UPDATE OF genre ON act
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+WHEN (OLD.genre IS DISTINCT FROM NEW.genre)
+EXECUTE FUNCTION check_act_genre_change();
+
+CREATE CONSTRAINT TRIGGER check_venue_capacity_integrity
+AFTER UPDATE OF capacity ON venue
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+WHEN (OLD.capacity IS DISTINCT FROM NEW.capacity)
+EXECUTE FUNCTION check_venue_capacity_change();
