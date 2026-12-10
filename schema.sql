@@ -162,3 +162,122 @@ BEGIN
     END IF;
 END;
 $$;
+
+-- BR-3: Performers require 60 minutes to travel between venues.
+CREATE FUNCTION validate_act_travel(p_gigid INTEGER)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM performance_times p1
+        JOIN performance_times p2
+            ON p1.actid = p2.actid
+            AND p1.gigid <> p2.gigid
+        JOIN gig g1 ON p1.gigid = g1.gigid
+        JOIN gig g2 ON p2.gigid = g2.gigid
+        WHERE p1.gigid = p_gigid
+          AND g1.gigstatus = 'G'
+          AND g2.gigstatus = 'G'
+          AND g1.venueid <> g2.venueid
+          AND p1.ontime < p2.offtime + INTERVAL '60 minutes'
+          AND p2.ontime < p1.offtime + INTERVAL '60 minutes'
+    ) THEN
+        RAISE EXCEPTION 'BR-3: Insufficient act travel time for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+END;
+$$;
+
+-- BR-6: Venues require three hours between non-cancelled gigs.
+CREATE FUNCTION validate_venue_schedule(p_gigid INTEGER)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM gig g1
+        JOIN gig g2
+            ON g1.venueid = g2.venueid
+            AND g1.gigid <> g2.gigid
+        JOIN gig_end_times e1 ON g1.gigid = e1.gigid
+        JOIN gig_end_times e2 ON g2.gigid = e2.gigid
+        WHERE g1.gigid = p_gigid
+          AND g1.gigstatus = 'G'
+          AND g2.gigstatus = 'G'
+          AND g1.gigdatetime < e2.endtime + INTERVAL '180 minutes'
+          AND g2.gigdatetime < e1.endtime + INTERVAL '180 minutes'
+    ) THEN
+        RAISE EXCEPTION 'BR-6: Insufficient venue turnaround time for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+END;
+$$;
+
+-- Validate capacity, available ticket types and purchase consistency.
+CREATE FUNCTION validate_gig_tickets(p_gigid INTEGER)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    venue_capacity INTEGER;
+    gig_status VARCHAR(1);
+BEGIN
+    SELECT v.capacity, g.gigstatus
+    INTO venue_capacity, gig_status
+    FROM gig g
+    JOIN venue v ON g.venueid = v.venueid
+    WHERE g.gigid = p_gigid;
+
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+
+    -- Every gig must offer a standard adult ticket.
+    IF NOT EXISTS (
+        SELECT 1
+        FROM gig_ticket
+        WHERE gigid = p_gigid AND pricetype = 'A'
+    ) THEN
+        RAISE EXCEPTION 'Missing adult ticket type for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+
+    -- BR-8: Every purchased ticket occupies a place at the venue.
+    IF (
+        SELECT COUNT(*)
+        FROM ticket
+        WHERE gigid = p_gigid
+    ) > venue_capacity THEN
+        RAISE EXCEPTION 'BR-8: Venue capacity exceeded for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+
+    -- Purchased prices must match advertised prices unless refunded.
+    IF EXISTS (
+        SELECT 1
+        FROM ticket purchased
+        JOIN gig_ticket advertised USING (gigid, pricetype)
+        WHERE purchased.gigid = p_gigid
+          AND purchased.cost <> advertised.price
+          AND NOT (gig_status = 'C' AND purchased.cost = 0)
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent ticket cost for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+
+    -- An email address identifies a customer across all gigs.
+    IF EXISTS (
+        SELECT 1
+        FROM ticket t1
+        JOIN ticket t2 ON t1.customeremail = t2.customeremail
+        WHERE t1.gigid = p_gigid
+          AND t1.customername <> t2.customername
+    ) THEN
+        RAISE EXCEPTION 'Inconsistent customer identity for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+END;
+$$;
