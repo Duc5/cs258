@@ -3,6 +3,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Savepoint;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -101,8 +102,119 @@ public class GigSystem {
         }
     }
 
-    public static void task2(Connection conn, String venue, String gigTitle, LocalDateTime gigStart, int adultTicketPrice, ActPerformanceDetails[] actDetails){
-        
+    public static void task2(Connection conn, String venue, String gigTitle,
+                             LocalDateTime gigStart, int adultTicketPrice, ActPerformanceDetails[] actDetails) {
+        if (actDetails == null || actDetails.length == 0) {
+            return;
+        }
+
+        // The assessment defines the start as the earliest performance in the input.
+        LocalDateTime start = null;
+        for (ActPerformanceDetails detail : actDetails) {
+            if (detail == null || detail.getOnTime() == null) {
+                return;
+            }
+            LocalDateTime onTime = detail.getOnTime();
+            if (start == null || onTime.isBefore(start)) {
+                start = onTime;
+            }
+        }
+
+        String insertGig = """
+            INSERT INTO gig (venueid, gigtitle, gigdatetime, gigstatus)
+            SELECT venueid, ?, ?, 'G'
+            FROM venue WHERE venuename = ?
+            RETURNING gigid
+            """;
+        String insertPrice = """
+            INSERT INTO gig_ticket (gigid, pricetype, price) VALUES (?, 'A', ?)
+            """;
+        String insertPerformance = """
+            INSERT INTO act_gig (actid, gigid, actgigfee, ontime, duration)
+            VALUES (?, ?, ?, ?, ?)
+            """;
+
+        try {
+            // Use a savepoint if the caller already owns the transaction.
+            boolean ownTransaction = conn.getAutoCommit();
+            Savepoint beforeTask = null;
+            if (ownTransaction) {
+                conn.setAutoCommit(false);
+            } else {
+                beforeTask = conn.setSavepoint();
+            }
+
+            try {
+                // Serialize cooperating writers before looking up the venue or inserting any rows.
+                try (PreparedStatement stmt = conn.prepareStatement(
+                        "LOCK TABLE gig IN SHARE ROW EXCLUSIVE MODE")) {
+                    stmt.execute();
+                }
+
+                int gigID;
+                try (PreparedStatement stmt = conn.prepareStatement(insertGig)) {
+                    stmt.setString(1, gigTitle);
+                    stmt.setObject(2, start);
+                    stmt.setString(3, venue);
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new SQLException("Unknown venue: " + venue);
+                        }
+                        gigID = rs.getInt(1);
+                    }
+                }
+
+                try (PreparedStatement stmt = conn.prepareStatement(insertPrice)) {
+                    stmt.setInt(1, gigID);
+                    stmt.setInt(2, adultTicketPrice);
+                    stmt.executeUpdate();
+                }
+
+                try (PreparedStatement stmt = conn.prepareStatement(insertPerformance)) {
+                    for (ActPerformanceDetails detail : actDetails) {
+                        stmt.setInt(1, detail.getActID());
+                        stmt.setInt(2, gigID);
+                        stmt.setInt(3, detail.getFee());
+                        stmt.setObject(4, detail.getOnTime());
+                        stmt.setInt(5, detail.getDuration());
+                        stmt.addBatch();
+                    }
+                    stmt.executeBatch();
+                }
+
+                if (ownTransaction) {
+                    // The deferred constraints validate the entire gig at commit.
+                    conn.commit();
+                } else {
+                    // Check this gig without committing unrelated work or changing constraint modes.
+                    String validate = """
+                        SELECT validate_gig_schedule(gigid), validate_act_travel(gigid),
+                               validate_venue_schedule(gigid), validate_gig_tickets(gigid)
+                        FROM gig WHERE gigid = ?
+                        """;
+                    try (PreparedStatement stmt = conn.prepareStatement(validate)) {
+                        stmt.setInt(1, gigID);
+                        stmt.execute();
+                    }
+                    conn.releaseSavepoint(beforeTask);
+                }
+            } catch (SQLException | RuntimeException e) {
+                e.printStackTrace();
+                if (ownTransaction) {
+                    conn.rollback();
+                } else {
+                    conn.rollback(beforeTask);
+                    conn.releaseSavepoint(beforeTask);
+                }
+            }
+
+            // Restoring auto-commit after a failed rollback could commit partial work.
+            if (ownTransaction) {
+                conn.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
     }
 
     public static void task3(Connection conn, int gigid, String name, String email, String ticketType){

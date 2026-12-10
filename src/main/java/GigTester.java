@@ -1,9 +1,13 @@
 import java.util.Date;
 import java.net.ConnectException;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.text.SimpleDateFormat;
 
+import java.util.Arrays;
 import java.util.Random;
 import java.util.GregorianCalendar;
 
@@ -38,7 +42,8 @@ public class GigTester {
                             System.out.println("Test 1 status: " + testTask1());
                             break;
                         case 2:
-                            System.out.println("Test 2 status: " + testTask2());
+                            // Check rejection before inserting the valid gig for the same venue and date.
+                            System.out.println("Test 2 status: " + (testTask2Invalid() && testTask2()));
                             break;
                         case 3:
                             System.out.println("Test 3 status: " + testTask3());
@@ -96,57 +101,121 @@ public class GigTester {
         return true;
     }
     
-    public static boolean testTask2(){
-        LocalDateTime[] onDates = new LocalDateTime[3];
-        onDates[0] = LocalDateTime.of(2021,java.time.Month.NOVEMBER,02,20,00);
-        onDates[1] = LocalDateTime.of(2021,java.time.Month.NOVEMBER,02,20,30);
-        onDates[2] = LocalDateTime.of(2021,java.time.Month.NOVEMBER,02,21,30);
-        ActPerformanceDetails[] apd = new ActPerformanceDetails[3];
-        apd[0] = new ActPerformanceDetails(3, 20000, onDates[0], 30);
-        apd[1] = new ActPerformanceDetails(4, 30000, onDates[1], 40);
-        apd[2] = new ActPerformanceDetails(6, 10000, onDates[2], 20);
+    public static boolean testTask2() {
+        String title = "The November Party";
+        LocalDateTime start = LocalDateTime.of(2021, 11, 2, 20, 0);
+        String gigQuery = """
+            SELECT gigid, venuename, gigdatetime, gigstatus
+            FROM gig JOIN venue USING (venueid)
+            WHERE gigtitle = ? AND gigdatetime = ?
+            """;
+        String scheduleQuery = """
+            SELECT actid, actgigfee, ontime, duration
+            FROM act_gig WHERE gigid = ? ORDER BY ontime
+            """;
 
-        
-        Connection conn = GigSystem.getSocketConnection();
+        try (Connection conn = GigSystem.getSocketConnection()) {
+            checkValues(task2Counts(conn), "6,8,50,105,50,40");
+            GigSystem.task2(conn, venues[3], title, start, 40, novemberLineUp(start, false));
+            checkValues(task2Counts(conn), "6,8,51,108,51,40");
 
-        GigSystem.task2(conn,venues[3],"The November Party",onDates[0],40,apd);
-        System.out.println("Should test task2 - you need to implement the test");
+            int gigID;
+            try (PreparedStatement stmt = conn.prepareStatement(gigQuery)) {
+                stmt.setString(1, title);
+                stmt.setObject(2, start);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    checkValues(String.valueOf(rs.next()), "true");
+                    gigID = rs.getInt("gigid");
+                    checkValues(rs.getString("venuename"), venues[3]);
+                    checkValues(rs.getObject("gigdatetime", LocalDateTime.class).toString(), start.toString());
+                    checkValues(rs.getString("gigstatus"), "G");
+                    checkValues(String.valueOf(rs.next()), "false");
+                }
+            }
 
-        try{
-            conn.close();
-        }catch(Exception e){
+            String[][] performances = {
+                {"3", "20000", "2021-11-02 20:00:00", "30"},
+                {"4", "30000", "2021-11-02 20:30:00", "40"},
+                {"6", "10000", "2021-11-02 21:30:00", "20"}
+            };
+            try (PreparedStatement stmt = conn.prepareStatement(scheduleQuery)) {
+                stmt.setInt(1, gigID);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    checkValues(Arrays.deepToString(GigSystem.convertResultToStrings(rs)),
+                                Arrays.deepToString(performances));
+                }
+            }
+            try (PreparedStatement stmt = conn.prepareStatement(
+                    "SELECT pricetype, price FROM gig_ticket WHERE gigid = ?")) {
+                stmt.setInt(1, gigID);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    checkValues(Arrays.deepToString(GigSystem.convertResultToStrings(rs)), "[[A, 40]]");
+                }
+            }
+
+            String[][] lineUp = {
+                {"Join Division", "20:00", "20:30"},
+                {"The Selecter", "20:30", "21:10"},
+                {"ViewBee 40", "21:30", "21:50"}
+            };
+            checkValues(Arrays.deepToString(GigSystem.task1(conn, gigID)), Arrays.deepToString(lineUp));
+            checkValues(String.valueOf(conn.getAutoCommit()), "true");
+            return true;
+        } catch (Exception e) {
             e.printStackTrace();
+            return false;
         }
-        return false;
-        //You should put some test code here to read the state of the database after calling task 2 and check it is what you expected
-        //You could also call testTask1 here to check the schedule matches what you think it should
     }
 
-    //This method isn't called by anywhere - you can adapt it if you like
-    public static boolean testTask2Invalid(){
-        LocalDateTime[] onDates = new LocalDateTime[3];
-        onDates[0] = LocalDateTime.of(2021,java.time.Month.NOVEMBER,02,20,00);
-        onDates[1] = LocalDateTime.of(2021,java.time.Month.NOVEMBER,02,20,30);
-        //Nothing should be added, because there is a gap of more than 30 minutes between the second and third act
-        onDates[2] = LocalDateTime.of(2021,java.time.Month.NOVEMBER,02,22,20);
-        ActPerformanceDetails[] apd = new ActPerformanceDetails[3];
-        apd[0] = new ActPerformanceDetails(3, 20000, onDates[0], 30);
-        apd[1] = new ActPerformanceDetails(4, 30000, onDates[1], 40);
-        apd[2] = new ActPerformanceDetails(6, 10000, onDates[2], 20);
-
-        Connection conn = GigSystem.getSocketConnection();
-        
-        GigSystem.task2(conn,venues[3],"The November Party", onDates[0],40,apd);
-        System.out.println("Should test task2Invalid - you need to implement the test");
-
-        try{
-            conn.close();
-        }catch(Exception e){
+    public static boolean testTask2Invalid() {
+        LocalDateTime start = LocalDateTime.of(2021, 11, 2, 20, 0);
+        try (Connection conn = GigSystem.getSocketConnection();
+             Connection observer = GigSystem.getSocketConnection()) {
+            checkValues(task2Counts(observer), "6,8,50,105,50,40");
+            String before = task2Snapshot(observer);
+            GigSystem.task2(conn, venues[3], "The November Party", start, 40, novemberLineUp(start, true));
+            checkValues(task2Snapshot(observer), before);
+            checkValues(String.valueOf(conn.getAutoCommit()), "true");
+            return true;
+        } catch (Exception e) {
             e.printStackTrace();
+            return false;
         }
-        return false;
-        //You should put some test code here to read the state of the database after calling task 2 and check it is what you expected
-        //You could also call testTask1 here to check the schedule matches what you think it should
+    }
+
+    private static ActPerformanceDetails[] novemberLineUp(LocalDateTime start, boolean invalid) {
+        // The invalid example leaves 70 minutes between the second and third acts.
+        return new ActPerformanceDetails[] {
+            new ActPerformanceDetails(3, 20000, start, 30),
+            new ActPerformanceDetails(4, 30000, start.plusMinutes(30), 40),
+            new ActPerformanceDetails(6, 10000, start.plusMinutes(invalid ? 140 : 90), 20)
+        };
+    }
+
+    private static String task2Counts(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery("""
+                SELECT CONCAT_WS(',', (SELECT COUNT(*) FROM act), (SELECT COUNT(*) FROM venue),
+                    (SELECT COUNT(*) FROM gig), (SELECT COUNT(*) FROM act_gig),
+                    (SELECT COUNT(*) FROM gig_ticket), (SELECT COUNT(*) FROM ticket))
+                """)) {
+            rs.next();
+            return rs.getString(1);
+        }
+    }
+
+    private static String task2Snapshot(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery("""
+                SELECT JSONB_BUILD_ARRAY(
+                    (SELECT JSONB_AGG(a ORDER BY actid) FROM act a),
+                    (SELECT JSONB_AGG(v ORDER BY venueid) FROM venue v),
+                    (SELECT JSONB_AGG(g ORDER BY gigid) FROM gig g),
+                    (SELECT JSONB_AGG(p ORDER BY gigid, ontime) FROM act_gig p),
+                    (SELECT JSONB_AGG(f ORDER BY gigid, pricetype) FROM gig_ticket f),
+                    (SELECT JSONB_AGG(t ORDER BY ticketid) FROM ticket t))
+                """)) {
+            rs.next();
+            return rs.getString(1);
+        }
     }
 
     public static boolean testTask3(){
