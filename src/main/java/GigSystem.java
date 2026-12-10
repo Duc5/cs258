@@ -217,8 +217,68 @@ public class GigSystem {
         }
     }
 
-    public static void task3(Connection conn, int gigid, String name, String email, String ticketType){
-        
+    public static void task3(Connection conn, int gigid, String name, String email, String ticketType) {
+        String sql = """
+            INSERT INTO ticket (gigid, pricetype, cost, customername, customeremail)
+            SELECT gt.gigid, gt.pricetype, gt.price, ?, ?
+            FROM gig_ticket gt JOIN gig g USING (gigid)
+            WHERE gt.gigid = ? AND gt.pricetype = ? AND g.gigstatus = 'G'
+            """;
+
+        try {
+            // Use a savepoint if the caller already owns the transaction.
+            boolean ownTransaction = conn.getAutoCommit();
+            Savepoint beforeTask = null;
+            if (ownTransaction) {
+                conn.setAutoCommit(false);
+            } else {
+                beforeTask = conn.setSavepoint();
+            }
+
+            try {
+                // Serialize cooperating writers before looking up the fare or inserting a ticket.
+                try (PreparedStatement stmt = conn.prepareStatement(
+                        "LOCK TABLE gig IN SHARE ROW EXCLUSIVE MODE")) {
+                    stmt.execute();
+                }
+
+                try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+                    stmt.setString(1, name);
+                    stmt.setString(2, email);
+                    stmt.setInt(3, gigid);
+                    stmt.setString(4, ticketType);
+                    if (stmt.executeUpdate() != 1) {
+                        throw new SQLException("No matching active gig and ticket type");
+                    }
+                }
+
+                if (ownTransaction) {
+                    conn.commit();
+                } else {
+                    // Check the booking without committing unrelated work or changing constraint modes.
+                    try (PreparedStatement stmt = conn.prepareStatement("SELECT validate_gig_tickets(?)")) {
+                        stmt.setInt(1, gigid);
+                        stmt.execute();
+                    }
+                    conn.releaseSavepoint(beforeTask);
+                }
+            } catch (SQLException | RuntimeException e) {
+                e.printStackTrace();
+                if (ownTransaction) {
+                    conn.rollback();
+                } else {
+                    conn.rollback(beforeTask);
+                    conn.releaseSavepoint(beforeTask);
+                }
+            }
+
+            // Restoring auto-commit after a failed rollback could commit partial work.
+            if (ownTransaction) {
+                conn.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
     }
 
     public static String[][] task4(Connection conn, int gigID, String actName){

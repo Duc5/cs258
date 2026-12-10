@@ -218,24 +218,62 @@ public class GigTester {
         }
     }
 
-    public static boolean testTask3(){
-        int gigid = 24;
+    public static boolean testTask3() {
+        int gigID = 24;
         String name = "B Simpson";
         String email = "bsimpson@testemail";
+        String purchase = """
+            SELECT ticketid, pricetype, cost, customername, customeremail
+            FROM ticket WHERE gigid = ?
+            """;
 
-        Connection conn = GigSystem.getSocketConnection();
-        GigSystem.task3(conn, gigid, name, email,"A");
+        try (Connection conn = GigSystem.getSocketConnection();
+             Connection observer = GigSystem.getSocketConnection();
+             PreparedStatement stmt = observer.prepareStatement(purchase)) {
+            stmt.setInt(1, gigID);
+            try (ResultSet rs = stmt.executeQuery()) {
+                checkValues(String.valueOf(rs.next()), "false");
+            }
 
-        System.out.println("Should test task3 - you need to implement the test");
+            String before = task3Snapshot(observer, null);
+            GigSystem.task3(conn, gigID, name, email, "A");
 
-        try{
-            conn.close();
-        }catch(Exception e){
+            int ticketID;
+            try (ResultSet rs = stmt.executeQuery()) {
+                checkValues(String.valueOf(rs.next()), "true");
+                ticketID = rs.getInt("ticketid");
+                checkValues(rs.getString("pricetype"), "A");
+                checkValues(rs.getString("cost"), "40");
+                checkValues(rs.getString("customername"), name);
+                checkValues(rs.getString("customeremail"), email);
+                checkValues(String.valueOf(rs.next()), "false");
+            }
+
+            checkValues(task3Snapshot(observer, ticketID), before);
+            checkValues(String.valueOf(conn.getAutoCommit()), "true");
+            return true;
+        } catch (Exception e) {
             e.printStackTrace();
+            return false;
         }
-        return false;
-        //You should put some test code here to read the state of the database after calling task 3 and check it is what you expected
-        //You could also call testTask1 here to check the scshedule matches what you think it should
+    }
+
+    private static String task3Snapshot(Connection conn, Integer newTicketID) throws SQLException {
+        try (PreparedStatement stmt = conn.prepareStatement("""
+                SELECT JSONB_BUILD_ARRAY(
+                    (SELECT JSONB_AGG(a ORDER BY actid) FROM act a),
+                    (SELECT JSONB_AGG(v ORDER BY venueid) FROM venue v),
+                    (SELECT JSONB_AGG(g ORDER BY gigid) FROM gig g),
+                    (SELECT JSONB_AGG(p ORDER BY gigid, ontime) FROM act_gig p),
+                    (SELECT JSONB_AGG(f ORDER BY gigid, pricetype) FROM gig_ticket f),
+                    (SELECT JSONB_AGG(t ORDER BY ticketid) FROM ticket t WHERE ticketid IS DISTINCT FROM ?))
+                """)) {
+            stmt.setObject(1, newTicketID, java.sql.Types.INTEGER);
+            try (ResultSet rs = stmt.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        }
     }
 
     public static boolean testTask4(){
