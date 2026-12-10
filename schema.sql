@@ -52,3 +52,27 @@ CREATE TABLE ticket (
     -- A purchase must match a price type offered for this particular gig.
     FOREIGN KEY (gigid, pricetype) REFERENCES gig_ticket(gigid, pricetype)
 );
+
+-- Derive the full end timestamp of each performance.
+CREATE VIEW performance_times AS
+SELECT actid, gigid, actgigfee, ontime, duration,
+       ontime + duration * INTERVAL '1 minute' AS offtime
+FROM act_gig;
+
+-- A gig finishes when its last performance ends.
+CREATE VIEW gig_end_times AS
+SELECT gigid, MAX(offtime) AS endtime
+FROM performance_times
+GROUP BY gigid;
+
+-- Join the latest start time back to its performance to identify the act.
+CREATE VIEW gig_headliners AS
+SELECT performance.gigid, performance.actid
+FROM act_gig AS performance
+JOIN (
+    SELECT gigid, MAX(ontime) AS last_ontime
+    FROM act_gig
+    GROUP BY gigid
+) AS last_performance
+    ON performance.gigid = last_performance.gigid
+    AND performance.ontime = last_performance.last_ontime;
