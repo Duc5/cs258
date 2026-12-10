@@ -80,8 +80,25 @@ public class GigSystem {
      * You may add extra methods if you wish (and you may overload the existing methods - as long as the original version is implemented)
      */
 
-    public static String[][] task1(Connection conn, int gigID){
-        return null;
+    public static String[][] task1(Connection conn, int gigID) {
+        String sql = """
+            SELECT a.actname, TO_CHAR(p.ontime, 'HH24:MI') AS ontime,
+                   TO_CHAR(p.offtime, 'HH24:MI') AS offtime
+            FROM performance_times p
+            JOIN act a ON a.actid = p.actid
+            WHERE p.gigid = ?
+            ORDER BY p.ontime
+            """;
+
+        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setInt(1, gigID);
+            try (ResultSet rs = stmt.executeQuery()) {
+                return convertResultToStrings(rs);
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
     public static void task2(Connection conn, String venue, String gigTitle, LocalDateTime gigStart, int adultTicketPrice, ActPerformanceDetails[] actDetails){
