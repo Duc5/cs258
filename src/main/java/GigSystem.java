@@ -169,14 +169,10 @@ public class GigSystem {
             if (!ownTransaction) {
                 // Check this gig without committing unrelated work or changing constraint modes.
                 String validate = """
-                    SELECT validate_gig_schedule(gigid), validate_act_travel(gigid),
-                           validate_venue_schedule(gigid), validate_gig_tickets(gigid)
+                    SELECT validate_gig_schedule(gigid), validate_gig_tickets(gigid)
                     FROM gig WHERE gigid = ?
                     """;
-                try (PreparedStatement stmt = conn.prepareStatement(validate)) {
-                    stmt.setInt(1, gigID);
-                    stmt.execute();
-                }
+                executeForGig(conn, validate, gigID);
             }
             return null;
         });
@@ -203,10 +199,7 @@ public class GigSystem {
 
             if (!ownTransaction) {
                 // Check the booking without committing unrelated work or changing constraint modes.
-                try (PreparedStatement stmt = conn.prepareStatement("SELECT validate_gig_tickets(?)")) {
-                    stmt.setInt(1, gigid);
-                    stmt.execute();
-                }
+                executeForGig(conn, "SELECT validate_gig_tickets(?)", gigid);
             }
             return null;
         });
@@ -234,11 +227,7 @@ public class GigSystem {
             WHERE p.gigid = ? AND p.actid <> ?
               AND EXISTS (SELECT 1 FROM removed r WHERE r.ontime < p.ontime)
             """;
-        String validateSchedule = """
-            SELECT validate_gig_schedule(gigid), validate_act_travel(gigid),
-                   validate_venue_schedule(gigid)
-            FROM gig WHERE gigid = ?
-            """;
+        String validateSchedule = "SELECT validate_gig_schedule(?)";
         String customers = """
             SELECT DISTINCT customername, customeremail
             FROM ticket WHERE gigid = ? ORDER BY customername, customeremail
@@ -271,10 +260,7 @@ public class GigSystem {
                         stmt.executeUpdate();
                     }
                     // Detect rule violations while the original line-up can still be restored.
-                    try (PreparedStatement stmt = conn.prepareStatement(validateSchedule)) {
-                        stmt.setInt(1, gigID);
-                        stmt.execute();
-                    }
+                    executeForGig(conn, validateSchedule, gigID);
                 } catch (SQLException e) {
                     if (!"23514".equals(e.getSQLState())) {
                         throw e;
@@ -287,21 +273,10 @@ public class GigSystem {
 
             String[][] result;
             if (cancelGig) {
-                try (PreparedStatement stmt = conn.prepareStatement(
-                        "UPDATE gig SET gigstatus = 'C' WHERE gigid = ?")) {
-                    stmt.setInt(1, gigID);
-                    stmt.executeUpdate();
-                }
-                try (PreparedStatement stmt = conn.prepareStatement(
-                        "UPDATE ticket SET cost = 0 WHERE gigid = ?")) {
-                    stmt.setInt(1, gigID);
-                    stmt.executeUpdate();
-                }
+                executeForGig(conn, "UPDATE gig SET gigstatus = 'C' WHERE gigid = ?", gigID);
+                executeForGig(conn, "UPDATE ticket SET cost = 0 WHERE gigid = ?", gigID);
                 if (!ownTransaction) {
-                    try (PreparedStatement stmt = conn.prepareStatement("SELECT validate_gig_tickets(?)")) {
-                        stmt.setInt(1, gigID);
-                        stmt.execute();
-                    }
+                    executeForGig(conn, "SELECT validate_gig_tickets(?)", gigID);
                 }
                 try (PreparedStatement stmt = conn.prepareStatement(customers)) {
                     stmt.setInt(1, gigID);
@@ -458,6 +433,14 @@ public class GigSystem {
         } catch (SQLException e) {
             e.printStackTrace();
             return null;
+        }
+    }
+
+    private static void executeForGig(Connection conn, String sql, int gigID)
+            throws SQLException {
+        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+            stmt.setInt(1, gigID);
+            stmt.execute();
         }
     }
 

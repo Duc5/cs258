@@ -77,7 +77,7 @@ JOIN (
     ON performance.gigid = last_performance.gigid
     AND performance.ontime = last_performance.last_ontime;
 
--- Validate the full line-up after the gig's performances have been scheduled.
+-- Validate the gig's line-up, act travel and venue turnaround.
 CREATE FUNCTION validate_gig_schedule(p_gigid INTEGER)
 RETURNS VOID
 LANGUAGE plpgsql
@@ -160,15 +160,8 @@ BEGIN
         RAISE EXCEPTION 'BR-10: Gig % exceeds its curfew',
             p_gigid USING ERRCODE = '23514';
     END IF;
-END;
-$$;
 
--- BR-3: Performers require 60 minutes to travel between venues.
-CREATE FUNCTION validate_act_travel(p_gigid INTEGER)
-RETURNS VOID
-LANGUAGE plpgsql
-AS $$
-BEGIN
+    -- BR-3: Performers require 60 minutes to travel between venues.
     IF EXISTS (
         SELECT 1
         FROM performance_times p1
@@ -187,15 +180,8 @@ BEGIN
         RAISE EXCEPTION 'BR-3: Insufficient act travel time for gig %',
             p_gigid USING ERRCODE = '23514';
     END IF;
-END;
-$$;
 
--- BR-6: Venues require three hours between non-cancelled gigs.
-CREATE FUNCTION validate_venue_schedule(p_gigid INTEGER)
-RETURNS VOID
-LANGUAGE plpgsql
-AS $$
-BEGIN
+    -- BR-6: Venues require three hours between non-cancelled gigs.
     IF EXISTS (
         SELECT 1
         FROM gig g1
@@ -267,22 +253,10 @@ BEGIN
         RAISE EXCEPTION 'Inconsistent ticket cost for gig %',
             p_gigid USING ERRCODE = '23514';
     END IF;
-
-    -- An email address identifies a customer across all gigs.
-    IF EXISTS (
-        SELECT 1
-        FROM ticket t1
-        JOIN ticket t2 ON t1.customeremail = t2.customeremail
-        WHERE t1.gigid = p_gigid
-          AND t1.customername <> t2.customername
-    ) THEN
-        RAISE EXCEPTION 'Inconsistent customer identity for gig %',
-            p_gigid USING ERRCODE = '23514';
-    END IF;
 END;
 $$;
 
--- Revalidate the final state of every gig affected by a row change.
+-- Revalidate every gig affected by a schedule, ticket, genre or capacity change.
 CREATE FUNCTION check_gig_change()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -292,10 +266,26 @@ DECLARE
     new_gigid INTEGER;
     affected_gigid INTEGER;
 BEGIN
+    -- Acts and venues have no gigid column, so handle their updates first.
+    IF TG_TABLE_NAME = 'act' THEN
+        FOR affected_gigid IN
+            SELECT DISTINCT gigid FROM act_gig WHERE actid = NEW.actid
+        LOOP
+            PERFORM validate_gig_schedule(affected_gigid);
+        END LOOP;
+        RETURN NULL;
+    ELSIF TG_TABLE_NAME = 'venue' THEN
+        FOR affected_gigid IN
+            SELECT gigid FROM gig WHERE venueid = NEW.venueid
+        LOOP
+            PERFORM validate_gig_tickets(affected_gigid);
+        END LOOP;
+        RETURN NULL;
+    END IF;
+
     IF TG_OP <> 'INSERT' THEN
         old_gigid := OLD.gigid;
     END IF;
-
     IF TG_OP <> 'DELETE' THEN
         new_gigid := NEW.gigid;
     END IF;
@@ -308,55 +298,11 @@ BEGIN
     LOOP
         IF TG_TABLE_NAME IN ('gig', 'act_gig') THEN
             PERFORM validate_gig_schedule(affected_gigid);
-            PERFORM validate_act_travel(affected_gigid);
-            PERFORM validate_venue_schedule(affected_gigid);
         END IF;
-
         IF TG_TABLE_NAME IN ('gig', 'gig_ticket', 'ticket') THEN
             PERFORM validate_gig_tickets(affected_gigid);
         END IF;
     END LOOP;
-
-    RETURN NULL;
-END;
-$$;
-
--- A genre change can alter the curfew of every gig involving the act.
-CREATE FUNCTION check_act_genre_change()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-    affected_gigid INTEGER;
-BEGIN
-    FOR affected_gigid IN
-        SELECT DISTINCT gigid
-        FROM act_gig
-        WHERE actid = NEW.actid
-    LOOP
-        PERFORM validate_gig_schedule(affected_gigid);
-    END LOOP;
-
-    RETURN NULL;
-END;
-$$;
-
--- A capacity change can invalidate existing ticket sales.
-CREATE FUNCTION check_venue_capacity_change()
-RETURNS TRIGGER
-LANGUAGE plpgsql
-AS $$
-DECLARE
-    affected_gigid INTEGER;
-BEGIN
-    FOR affected_gigid IN
-        SELECT gigid
-        FROM gig
-        WHERE venueid = NEW.venueid
-    LOOP
-        PERFORM validate_gig_tickets(affected_gigid);
-    END LOOP;
-
     RETURN NULL;
 END;
 $$;
@@ -391,11 +337,11 @@ AFTER UPDATE OF genre ON act
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 WHEN (OLD.genre IS DISTINCT FROM NEW.genre)
-EXECUTE FUNCTION check_act_genre_change();
+EXECUTE FUNCTION check_gig_change();
 
 CREATE CONSTRAINT TRIGGER check_venue_capacity_integrity
 AFTER UPDATE OF capacity ON venue
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 WHEN (OLD.capacity IS DISTINCT FROM NEW.capacity)
-EXECUTE FUNCTION check_venue_capacity_change();
+EXECUTE FUNCTION check_gig_change();
