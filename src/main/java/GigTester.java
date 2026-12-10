@@ -408,10 +408,8 @@ public class GigTester {
             if(out.length != acts.length){
                 throw new TestFailedException("Length " + out.length,"Length " + acts.length);
             }
-            if(out[0].length != 2){
-                throw new TestFailedException("Columns " + out[0].length, "2");
-            }
             for(int i = 0; i < acts.length; i++){
+                checkValues(String.valueOf(out[i].length), "2");
                 checkValues(out[i][0],acts[i]);
                 checkValues(out[i][1],customers[i]);
             }
@@ -445,10 +443,8 @@ public class GigTester {
             if(out.length != acts.length){
                 throw new TestFailedException("Length " + out.length,"Length " + acts.length);
             }
-            if(out[0].length != 3){
-                throw new TestFailedException("Columns " + out[0].length, "3");
-            }
             for(int i = 0; i < acts.length; i++){
+                checkValues(String.valueOf(out[i].length), "3");
                 checkValues(out[i][0],venues[i]);
                 checkValues(out[i][1],acts[i]);
                 checkValues(out[i][2],seats[i]);

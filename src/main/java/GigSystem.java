@@ -492,12 +492,63 @@ public class GigSystem {
         }
     }
 
-    public static String[][] task7(Connection conn){
-        return null;
+    public static String[][] task7(Connection conn) {
+        String sql = """
+            WITH headline_gigs AS (
+                SELECT h.actid, g.gigid, EXTRACT(YEAR FROM g.gigdatetime)::integer AS gig_year
+                FROM gig_headliners h JOIN gig g USING (gigid)
+                WHERE g.gigstatus = 'G'
+            ), required_years AS (
+                SELECT actid, COUNT(DISTINCT gig_year) AS year_count
+                FROM headline_gigs GROUP BY actid
+            ), attendance AS (
+                SELECT h.actid, t.customeremail, t.customername,
+                       COUNT(DISTINCT h.gig_year) AS years_attended,
+                       COUNT(*) AS tickets_bought
+                FROM headline_gigs h JOIN ticket t USING (gigid)
+                GROUP BY h.actid, t.customeremail, t.customername
+            ), regulars AS (
+                SELECT p.actid, p.customeremail, p.customername, p.tickets_bought
+                FROM attendance p JOIN required_years r USING (actid)
+                WHERE p.years_attended = r.year_count
+            )
+            SELECT a.actname, COALESCE(c.customername, '[None]') AS customername
+            FROM required_years r JOIN act a USING (actid)
+            LEFT JOIN regulars c USING (actid)
+            ORDER BY a.actname, c.tickets_bought DESC NULLS LAST,
+                     c.customername, c.customeremail
+            """;
+        try (PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            return convertResultToStrings(rs);
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
-    public static String[][] task8(Connection conn){
-        return null;
+    public static String[][] task8(Connection conn) {
+        String sql = """
+            WITH average_price AS (
+                SELECT ROUND(AVG(t.cost)) AS price
+                FROM ticket t JOIN gig g USING (gigid)
+                WHERE g.gigstatus = 'G'
+            ), pairings AS (
+                SELECT v.venuename, a.actname, v.capacity,
+                       CEIL((v.hirecost::numeric + a.standardfee) / p.price) AS tickets_required
+                FROM venue v CROSS JOIN act a CROSS JOIN average_price p
+            )
+            SELECT venuename, actname, tickets_required
+            FROM pairings WHERE tickets_required <= capacity
+            ORDER BY venuename, tickets_required DESC, actname
+            """;
+        try (PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            return convertResultToStrings(rs);
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
     /**
