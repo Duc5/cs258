@@ -276,27 +276,60 @@ public class GigTester {
         }
     }
 
-    public static boolean testTask4(){
-        int cancelGigID = 40;
-        String actName = "Scalar Swift";
-        Connection conn = GigSystem.getSocketConnection();
+    public static boolean testTask4() {
+        int gigID = 40;
+        String[][] customers = {{"c2 c2", "c22cc@example.com"}, {"d3 d3", "d33dd@example.com"}};
+        String[][] lineUp = {{"Scalar Swift", "20:00", "21:15"}};
 
-        GigSystem.task4(conn,cancelGigID,actName);
-        System.out.println("Should test task4 - you need to implement the test");
+        try (Connection conn = GigSystem.getSocketConnection();
+             Connection observer = GigSystem.getSocketConnection()) {
+            checkValues(Arrays.deepToString(GigSystem.task1(observer, gigID)), Arrays.deepToString(lineUp));
+            String before = task4Snapshot(observer, gigID);
+            checkValues(Arrays.deepToString(GigSystem.task4(conn, gigID, "Scalar Swift")),
+                        Arrays.deepToString(customers));
+            checkValues(task4Snapshot(observer, gigID), before);
 
-        //You should put some code here to read the state of the database after calling task 4 to confirm that the input gig has been cancelled
-
-        //For instance, if gigid 40 was to be cancelled in the main test data, the result should be:
-        // String[][] expectedEmails = {{"c2 c2","c22cc@example.com"},{"d3 d3","d33dd@example.com"}};
-
-        //In the case the gig is not cancelled, you can do something similar to testTask1
-        
-        try{
-            conn.close();
-        }catch(Exception e){
+            try (PreparedStatement stmt = observer.prepareStatement("""
+                    SELECT g.gigstatus, f.price, COUNT(t.ticketid),
+                           COUNT(t.ticketid) FILTER (WHERE t.cost = 0)
+                    FROM gig g JOIN gig_ticket f USING (gigid)
+                    LEFT JOIN ticket t ON t.gigid = f.gigid AND t.pricetype = f.pricetype
+                    WHERE g.gigid = ? AND f.pricetype = 'A'
+                    GROUP BY g.gigstatus, f.price
+                    """)) {
+                stmt.setInt(1, gigID);
+                try (ResultSet rs = stmt.executeQuery()) {
+                    checkValues(Arrays.deepToString(GigSystem.convertResultToStrings(rs)), "[[C, 40, 2, 2]]");
+                }
+            }
+            checkValues(String.valueOf(conn.getAutoCommit()), "true");
+            return true;
+        } catch (Exception e) {
             e.printStackTrace();
+            return false;
         }
-        return false;
+    }
+
+    private static String task4Snapshot(Connection conn, int gigID) throws SQLException {
+        // Compare all rows apart from the target gig's status and its purchased costs.
+        try (PreparedStatement stmt = conn.prepareStatement("""
+                SELECT JSONB_BUILD_ARRAY(
+                    (SELECT JSONB_AGG(a ORDER BY actid) FROM act a),
+                    (SELECT JSONB_AGG(v ORDER BY venueid) FROM venue v),
+                    (SELECT JSONB_AGG(CASE WHEN gigid = ? THEN TO_JSONB(g) - 'gigstatus'
+                                           ELSE TO_JSONB(g) END ORDER BY gigid) FROM gig g),
+                    (SELECT JSONB_AGG(p ORDER BY gigid, ontime) FROM act_gig p),
+                    (SELECT JSONB_AGG(f ORDER BY gigid, pricetype) FROM gig_ticket f),
+                    (SELECT JSONB_AGG(CASE WHEN gigid = ? THEN TO_JSONB(t) - 'cost'
+                                           ELSE TO_JSONB(t) END ORDER BY ticketid) FROM ticket t))
+                """)) {
+            stmt.setInt(1, gigID);
+            stmt.setInt(2, gigID);
+            try (ResultSet rs = stmt.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        }
     }
 
     public static boolean testTask5(){

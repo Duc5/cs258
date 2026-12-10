@@ -281,8 +281,149 @@ public class GigSystem {
         }
     }
 
-    public static String[][] task4(Connection conn, int gigID, String actName){
-        return null;
+    public static String[][] task4(Connection conn, int gigID, String actName) {
+        String lookup = """
+            SELECT g.gigstatus, a.actid, COALESCE(h.actid = a.actid, false) AS headliner
+            FROM gig g
+            LEFT JOIN act a ON a.actname = ? AND EXISTS (
+                SELECT 1 FROM act_gig p WHERE p.gigid = g.gigid AND p.actid = a.actid
+            )
+            LEFT JOIN gig_headliners h ON h.gigid = g.gigid
+            WHERE g.gigid = ?
+            """;
+        String reschedule = """
+            WITH removed AS (
+                DELETE FROM act_gig WHERE gigid = ? AND actid = ?
+                RETURNING ontime, duration
+            )
+            UPDATE act_gig p
+            SET ontime = p.ontime - (
+                SELECT SUM(r.duration) FROM removed r WHERE r.ontime < p.ontime
+            ) * INTERVAL '1 minute'
+            WHERE p.gigid = ? AND p.actid <> ?
+              AND EXISTS (SELECT 1 FROM removed r WHERE r.ontime < p.ontime)
+            """;
+        String validateSchedule = """
+            SELECT validate_gig_schedule(gigid), validate_act_travel(gigid),
+                   validate_venue_schedule(gigid)
+            FROM gig WHERE gigid = ?
+            """;
+        String customers = """
+            SELECT DISTINCT customername, customeremail
+            FROM ticket WHERE gigid = ? ORDER BY customername, customeremail
+            """;
+
+        try {
+            boolean ownTransaction = conn.getAutoCommit();
+            Savepoint beforeTask = null;
+            if (ownTransaction) {
+                conn.setAutoCommit(false);
+            } else {
+                beforeTask = conn.setSavepoint();
+            }
+
+            String[][] result;
+            try {
+                // Hold the writer lock across both the reschedule and any fallback.
+                try (PreparedStatement stmt = conn.prepareStatement(
+                        "LOCK TABLE gig IN SHARE ROW EXCLUSIVE MODE")) {
+                    stmt.execute();
+                }
+
+                boolean cancelGig;
+                Integer actID;
+                try (PreparedStatement stmt = conn.prepareStatement(lookup)) {
+                    stmt.setString(1, actName);
+                    stmt.setInt(2, gigID);
+                    try (ResultSet rs = stmt.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new SQLException("Unknown gig: " + gigID);
+                        }
+                        cancelGig = "C".equals(rs.getString("gigstatus")) || rs.getBoolean("headliner");
+                        actID = rs.getObject("actid", Integer.class);
+                    }
+                }
+
+                if (!cancelGig && actID != null) {
+                    Savepoint attempt = conn.setSavepoint();
+                    try {
+                        // Shift surviving sets by the duration of earlier removed sets, preserving breaks.
+                        try (PreparedStatement stmt = conn.prepareStatement(reschedule)) {
+                            stmt.setInt(1, gigID);
+                            stmt.setInt(2, actID);
+                            stmt.setInt(3, gigID);
+                            stmt.setInt(4, actID);
+                            stmt.executeUpdate();
+                        }
+                        // Detect rule violations while the original line-up can still be restored.
+                        try (PreparedStatement stmt = conn.prepareStatement(validateSchedule)) {
+                            stmt.setInt(1, gigID);
+                            stmt.execute();
+                        }
+                    } catch (SQLException e) {
+                        if (!"23514".equals(e.getSQLState())) {
+                            throw e;
+                        }
+                        conn.rollback(attempt);
+                        cancelGig = true;
+                    }
+                    conn.releaseSavepoint(attempt);
+                }
+
+                if (cancelGig) {
+                    try (PreparedStatement stmt = conn.prepareStatement(
+                            "UPDATE gig SET gigstatus = 'C' WHERE gigid = ?")) {
+                        stmt.setInt(1, gigID);
+                        stmt.executeUpdate();
+                    }
+                    try (PreparedStatement stmt = conn.prepareStatement(
+                            "UPDATE ticket SET cost = 0 WHERE gigid = ?")) {
+                        stmt.setInt(1, gigID);
+                        stmt.executeUpdate();
+                    }
+                    if (!ownTransaction) {
+                        try (PreparedStatement stmt = conn.prepareStatement("SELECT validate_gig_tickets(?)")) {
+                            stmt.setInt(1, gigID);
+                            stmt.execute();
+                        }
+                    }
+                    try (PreparedStatement stmt = conn.prepareStatement(customers)) {
+                        stmt.setInt(1, gigID);
+                        try (ResultSet rs = stmt.executeQuery()) {
+                            result = convertResultToStrings(rs);
+                        }
+                    }
+                } else {
+                    result = task1(conn, gigID);
+                }
+                if (result == null) {
+                    throw new SQLException("Unable to retrieve Task 4 result");
+                }
+
+                if (ownTransaction) {
+                    conn.commit();
+                } else {
+                    conn.releaseSavepoint(beforeTask);
+                }
+            } catch (SQLException | RuntimeException e) {
+                e.printStackTrace();
+                if (ownTransaction) {
+                    conn.rollback();
+                } else {
+                    conn.rollback(beforeTask);
+                    conn.releaseSavepoint(beforeTask);
+                }
+                result = null;
+            }
+
+            if (ownTransaction) {
+                conn.setAutoCommit(true);
+            }
+            return result;
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
     public static String[][] task5(Connection conn){
