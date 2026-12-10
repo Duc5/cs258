@@ -338,9 +338,11 @@ public class GigTester {
         //This data should work for the main set of test data.
         int numTickets[] = {1600, 2000, 1525, 1225, 1650, 1525, 1300, 1850, 2023, 398, 1873, 1849, 1125, 1949, 1498, 1073, 1900, 399, 749, 1425, 697, 1098, 2875, 825, 1224, 1849, 1149, 1525, 1625, 1548, 850, 300, 524, 775, 1297, 2522, 1274, 1150, 2250, 1223, 1974, 950, 775, 525, 749, 1800, 1900, 973, 298, 2275};
         try{
-            for(int i = 1; i < numTickets.length; i++){
-                checkValues(out[i-1][0],String.valueOf(i));
-                checkValues(out[i-1][1],String.valueOf(numTickets[i-1]));
+            checkValues(String.valueOf(out.length), String.valueOf(numTickets.length));
+            for (int i = 0; i < numTickets.length; i++) {
+                checkValues(String.valueOf(out[i].length), "2");
+                checkValues(out[i][0], String.valueOf(i + 1));
+                checkValues(out[i][1], String.valueOf(numTickets[i]));
             }
         }catch(Exception e){
             e.printStackTrace();

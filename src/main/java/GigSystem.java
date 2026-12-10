@@ -426,12 +426,70 @@ public class GigSystem {
         }
     }
 
-    public static String[][] task5(Connection conn){
-        return null;
+    public static String[][] task5(Connection conn) {
+        String sql = """
+            WITH agreed_fees AS (
+                SELECT DISTINCT gigid, actid, actgigfee FROM act_gig
+            ), fees AS (
+                SELECT gigid, SUM(actgigfee) AS total_fee
+                FROM agreed_fees GROUP BY gigid
+            ), revenue AS (
+                SELECT gigid, SUM(cost) AS total_revenue
+                FROM ticket GROUP BY gigid
+            ), cheapest AS (
+                SELECT gigid, MIN(price) AS min_price
+                FROM gig_ticket WHERE price > 0 GROUP BY gigid
+            )
+            SELECT g.gigid, GREATEST(0, CEIL((v.hirecost + COALESCE(f.total_fee, 0)
+                   - COALESCE(r.total_revenue, 0))::numeric / c.min_price)) AS tickets_required
+            FROM gig g
+            JOIN venue v USING (venueid)
+            LEFT JOIN fees f USING (gigid)
+            LEFT JOIN revenue r USING (gigid)
+            JOIN cheapest c USING (gigid)
+            WHERE g.gigstatus = 'G'
+            ORDER BY g.gigid
+            """;
+        try (PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            return convertResultToStrings(rs);
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
-    public static String[][] task6(Connection conn){
-        return null;
+    public static String[][] task6(Connection conn) {
+        String sql = """
+            WITH yearly AS (
+                SELECT a.actname, EXTRACT(YEAR FROM g.gigdatetime)::integer AS sales_year,
+                       COUNT(*) AS tickets_sold
+                FROM gig_headliners h
+                JOIN act a USING (actid)
+                JOIN gig g USING (gigid)
+                JOIN ticket t USING (gigid)
+                WHERE g.gigstatus = 'G'
+                GROUP BY a.actname, EXTRACT(YEAR FROM g.gigdatetime)::integer
+            ), totals AS (
+                SELECT actname, SUM(tickets_sold) AS tickets_sold
+                FROM yearly GROUP BY actname
+            ), report AS (
+                SELECT actname, sales_year, tickets_sold FROM yearly
+                UNION ALL
+                SELECT actname, NULL::integer, tickets_sold FROM totals
+            )
+            SELECT r.actname, COALESCE(r.sales_year::text, 'Total') AS year,
+                   r.tickets_sold
+            FROM report r JOIN totals t USING (actname)
+            ORDER BY t.tickets_sold, r.actname, r.sales_year NULLS LAST
+            """;
+        try (PreparedStatement stmt = conn.prepareStatement(sql);
+             ResultSet rs = stmt.executeQuery()) {
+            return convertResultToStrings(rs);
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
     public static String[][] task7(Connection conn){
