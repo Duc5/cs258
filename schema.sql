@@ -76,3 +76,89 @@ JOIN (
 ) AS last_performance
     ON performance.gigid = last_performance.gigid
     AND performance.ontime = last_performance.last_ontime;
+
+-- Validate the full line-up after the gig's performances have been scheduled.
+CREATE FUNCTION validate_gig_schedule(p_gigid INTEGER)
+RETURNS VOID
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    gig_start TIMESTAMP;
+    gig_end TIMESTAMP;
+    first_performance TIMESTAMP;
+    curfew TIMESTAMP;
+BEGIN
+    SELECT scheduled_gig.gigdatetime, ending.endtime
+    INTO gig_start, gig_end
+    FROM gig AS scheduled_gig
+    LEFT JOIN gig_end_times AS ending USING (gigid)
+    WHERE scheduled_gig.gigid = p_gigid;
+
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+
+    SELECT MIN(ontime)
+    INTO first_performance
+    FROM act_gig
+    WHERE gigid = p_gigid;
+
+    IF first_performance IS DISTINCT FROM gig_start THEN
+        RAISE EXCEPTION 'BR-7: First performance must start at the advertised time for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+
+    -- Check each transition for overlap, an invalid break or an uninterrupted repeat.
+    IF EXISTS (
+        SELECT 1
+        FROM (
+            SELECT actid, ontime,
+                   LAG(actid) OVER (ORDER BY ontime) AS previous_act,
+                   LAG(offtime) OVER (ORDER BY ontime) AS previous_end
+            FROM performance_times
+            WHERE gigid = p_gigid
+        ) AS schedule
+        WHERE ontime < previous_end
+           OR (ontime > previous_end AND ontime - previous_end NOT BETWEEN
+               INTERVAL '15 minutes' AND INTERVAL '30 minutes')
+           OR (ontime = previous_end AND actid = previous_act)
+    ) THEN
+        RAISE EXCEPTION 'BR-1/2/5: Invalid transition between performances for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+
+    -- All performances by an act at a gig use the same agreed fee.
+    IF EXISTS (
+        SELECT 1
+        FROM act_gig
+        WHERE gigid = p_gigid
+        GROUP BY actid
+        HAVING MIN(actgigfee) <> MAX(actgigfee)
+    ) THEN
+        RAISE EXCEPTION 'BR-4: Inconsistent act fees for gig %',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+
+    IF gig_end < gig_start + INTERVAL '60 minutes' THEN
+        RAISE EXCEPTION 'BR-9: Gig % is shorter than 60 minutes',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+
+    -- The general curfew is 01:00 on the day after the advertised start.
+    IF EXISTS (
+        SELECT 1
+        FROM act_gig AS performance
+        JOIN act AS performer USING (actid)
+        WHERE performance.gigid = p_gigid AND performer.genre IN ('Rock', 'Pop')
+    ) THEN
+        curfew := DATE_TRUNC('day', gig_start) + INTERVAL '23 hours';
+    ELSE
+        curfew := DATE_TRUNC('day', gig_start) + INTERVAL '25 hours';
+    END IF;
+
+    IF gig_end > curfew THEN
+        RAISE EXCEPTION 'BR-10: Gig % exceeds its curfew',
+            p_gigid USING ERRCODE = '23514';
+    END IF;
+END;
+$$;
