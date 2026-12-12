@@ -1,3 +1,5 @@
+-- Stores each act's details and standard performance fee.
+-- Unique names allow acts to be identified by name in task queries.
 CREATE TABLE act (
     actid SERIAL PRIMARY KEY,
     actname VARCHAR(100) NOT NULL UNIQUE,
@@ -5,6 +7,8 @@ CREATE TABLE act (
     standardfee INTEGER NOT NULL CHECK (standardfee >= 0)
 );
 
+-- Stores venue details, hire costs and maximum ticket capacities.
+-- Venue names are unique for lookups when organising gigs.
 CREATE TABLE venue (
     venueid SERIAL PRIMARY KEY,
     venuename VARCHAR(100) NOT NULL UNIQUE,
@@ -12,36 +16,47 @@ CREATE TABLE venue (
     capacity INTEGER NOT NULL CHECK (capacity >= 0)
 );
 
+-- Stores scheduled gigs and links each gig to its venue.
+-- Status G means going ahead and C means cancelled.
 CREATE TABLE gig (
     gigid SERIAL PRIMARY KEY,
     venueid INTEGER NOT NULL REFERENCES venue(venueid),
     gigtitle VARCHAR(100) NOT NULL,
     gigdatetime TIMESTAMP NOT NULL,
     gigstatus VARCHAR(1) NOT NULL CHECK (gigstatus IN ('G', 'C')),
+    -- BR-10: Gigs must start between 09:00 and 23:59.
     CONSTRAINT valid_gig_start CHECK (
         gigdatetime::TIME BETWEEN TIME '09:00' AND TIME '23:59'
     )
 );
 
+-- Stores individual performances and their agreed act fees.
+-- An act may perform multiple sets within the same gig.
 CREATE TABLE act_gig (
     actid INTEGER NOT NULL REFERENCES act(actid),
     gigid INTEGER NOT NULL REFERENCES gig(gigid),
     actgigfee INTEGER NOT NULL CHECK (actgigfee >= 0),
     ontime TIMESTAMP NOT NULL,
+    -- BR-5: Each performance must last between 15 and 90 minutes.
     duration INTEGER NOT NULL CHECK (duration BETWEEN 15 AND 90),
-    -- An act can play several sets. Deferral allows start times to be moved together.
+    -- Identify each performance by its gig and start time.
+    -- Deferrable uniqueness allows multiple start times to shift in one update.
     CONSTRAINT act_gig_pkey PRIMARY KEY (gigid, ontime)
         DEFERRABLE INITIALLY IMMEDIATE
 );
 
+-- Stores the ticket types offered at each gig and their advertised prices.
 CREATE TABLE gig_ticket (
     gigid INTEGER NOT NULL REFERENCES gig(gigid),
     pricetype VARCHAR(2) NOT NULL,
     price INTEGER NOT NULL CHECK (price >= 0),
     PRIMARY KEY (gigid, pricetype),
+    -- Adult tickets must have a positive price; other types may be free.
     CONSTRAINT positive_adult_price CHECK (pricetype <> 'A' OR price > 0)
 );
 
+-- Records individual ticket purchases and customer details.
+-- Purchased costs are stored separately so refunds do not alter advertised prices.
 CREATE TABLE ticket (
     ticketid SERIAL PRIMARY KEY,
     gigid INTEGER NOT NULL,
@@ -53,19 +68,20 @@ CREATE TABLE ticket (
     FOREIGN KEY (gigid, pricetype) REFERENCES gig_ticket(gigid, pricetype)
 );
 
--- Derive the full end timestamp of each performance.
+-- Calculates each performance's end timestamp for line-ups and schedule checks.
 CREATE VIEW performance_times AS
 SELECT actid, gigid, actgigfee, ontime, duration,
        ontime + duration * INTERVAL '1 minute' AS offtime
 FROM act_gig;
 
--- A gig finishes when its last performance ends.
+-- Finds each gig's finishing time for duration, curfew and venue turnaround checks.
 CREATE VIEW gig_end_times AS
 SELECT gigid, MAX(offtime) AS endtime
 FROM performance_times
 GROUP BY gigid;
 
--- Join the latest start time back to its performance to identify the act.
+-- Identifies each gig's headliner by joining its latest start time
+-- back to the corresponding performance.
 CREATE VIEW gig_headliners AS
 SELECT performance.gigid, performance.actid
 FROM act_gig AS performance
@@ -77,7 +93,9 @@ JOIN (
     ON performance.gigid = last_performance.gigid
     AND performance.ontime = last_performance.last_ontime;
 
--- Validate the gig's line-up, act travel and venue turnaround.
+-- Validates a gig's schedule against the scheduling business rules.
+-- Raises a check constraint violation if any rule is broken.
+-- SQLSTATE 23514 allows Task 4 to recognise business rule violations.
 CREATE FUNCTION validate_gig_schedule(p_gigid INTEGER)
 RETURNS VOID
 LANGUAGE plpgsql
@@ -88,16 +106,20 @@ DECLARE
     first_performance TIMESTAMP;
     curfew TIMESTAMP;
 BEGIN
+    -- Retrieve the gig's start and end times, including gigs without performances.
     SELECT scheduled_gig.gigdatetime, ending.endtime
     INTO gig_start, gig_end
     FROM gig AS scheduled_gig
     LEFT JOIN gig_end_times AS ending USING (gigid)
     WHERE scheduled_gig.gigid = p_gigid;
 
+    -- A deleted gig no longer needs to be validated.
     IF NOT FOUND THEN
         RETURN;
     END IF;
 
+    -- BR-7: The first performance must start at the advertised gig time.
+    -- IS DISTINCT FROM also rejects gigs with no performances.
     SELECT MIN(ontime)
     INTO first_performance
     FROM act_gig
@@ -108,7 +130,9 @@ BEGIN
             p_gigid USING ERRCODE = '23514';
     END IF;
 
-    -- Check each transition for overlap, an invalid break or an uninterrupted repeat.
+    -- BR-1/2/5: Compare each performance with the previous one using LAG.
+    -- Reject overlaps, invalid intervals and uninterrupted sets by the same act.
+    -- Any overlap must also cause an overlap between adjacent performances.
     IF EXISTS (
         SELECT 1
         FROM (
@@ -127,7 +151,8 @@ BEGIN
             p_gigid USING ERRCODE = '23514';
     END IF;
 
-    -- All performances by an act at a gig use the same agreed fee.
+    -- BR-4: All sets by an act at the same gig must use the same agreed fee.
+    -- Different minimum and maximum fees indicate inconsistent payments.
     IF EXISTS (
         SELECT 1
         FROM act_gig
@@ -139,12 +164,14 @@ BEGIN
             p_gigid USING ERRCODE = '23514';
     END IF;
 
+    -- BR-9: The gig must last at least 60 minutes, including intervals.
     IF gig_end < gig_start + INTERVAL '60 minutes' THEN
         RAISE EXCEPTION 'BR-9: Gig % is shorter than 60 minutes',
             p_gigid USING ERRCODE = '23514';
     END IF;
 
-    -- The general curfew is 01:00 on the day after the advertised start.
+    -- BR-10: Any Rock or Pop act brings the gig's curfew forward to 23:00.
+    -- Otherwise the curfew is 01:00 the following day.
     IF EXISTS (
         SELECT 1
         FROM act_gig AS performance
@@ -156,12 +183,14 @@ BEGIN
         curfew := DATE_TRUNC('day', gig_start) + INTERVAL '25 hours';
     END IF;
 
+    -- Compare full timestamps to handle gigs that finish after midnight.
     IF gig_end > curfew THEN
         RAISE EXCEPTION 'BR-10: Gig % exceeds its curfew',
             p_gigid USING ERRCODE = '23514';
     END IF;
 
-    -- BR-3: Performers require 60 minutes to travel between venues.
+    -- BR-3: Compare performances by the same act at different active venues.
+    -- The two time comparisons detect insufficient travel time in either order.
     IF EXISTS (
         SELECT 1
         FROM performance_times p1
@@ -174,6 +203,7 @@ BEGIN
           AND g1.gigstatus = 'G'
           AND g2.gigstatus = 'G'
           AND g1.venueid <> g2.venueid
+          -- Allow at least 60 minutes between one performance ending and the next starting.
           AND p1.ontime < p2.offtime + INTERVAL '60 minutes'
           AND p2.ontime < p1.offtime + INTERVAL '60 minutes'
     ) THEN
@@ -181,7 +211,8 @@ BEGIN
             p_gigid USING ERRCODE = '23514';
     END IF;
 
-    -- BR-6: Venues require three hours between non-cancelled gigs.
+    -- BR-6: Check that active gigs at the same venue are at least
+    -- three hours apart, regardless of which gig occurs first.
     IF EXISTS (
         SELECT 1
         FROM gig g1
@@ -202,7 +233,7 @@ BEGIN
 END;
 $$;
 
--- Validate capacity, available ticket types and purchase consistency.
+-- Validates ticket availability, venue capacity and purchased ticket costs.
 CREATE FUNCTION validate_gig_tickets(p_gigid INTEGER)
 RETURNS VOID
 LANGUAGE plpgsql
@@ -211,12 +242,14 @@ DECLARE
     venue_capacity INTEGER;
     gig_status VARCHAR(1);
 BEGIN
+    -- Retrieve the venue capacity and cancellation status for ticket checks.
     SELECT v.capacity, g.gigstatus
     INTO venue_capacity, gig_status
     FROM gig g
     JOIN venue v ON g.venueid = v.venueid
     WHERE g.gigid = p_gigid;
 
+    -- No ticket validation is needed if the gig no longer exists.
     IF NOT FOUND THEN
         RETURN;
     END IF;
@@ -231,7 +264,8 @@ BEGIN
             p_gigid USING ERRCODE = '23514';
     END IF;
 
-    -- BR-8: Every purchased ticket occupies a place at the venue.
+    -- BR-8: Count every purchased ticket, including free tickets,
+    -- to ensure sales do not exceed the venue capacity.
     IF (
         SELECT COUNT(*)
         FROM ticket
@@ -241,7 +275,8 @@ BEGIN
             p_gigid USING ERRCODE = '23514';
     END IF;
 
-    -- Purchased prices must match advertised prices unless refunded.
+    -- Purchased costs must match the advertised price.
+    -- Cancelled gigs may have zero-cost tickets to represent refunds.
     IF EXISTS (
         SELECT 1
         FROM ticket purchased
@@ -268,6 +303,7 @@ DECLARE
 BEGIN
     -- Acts and venues have no gigid column, so handle their updates first.
     IF TG_TABLE_NAME = 'act' THEN
+        -- A genre change may alter the curfew of every gig featuring this act.
         FOR affected_gigid IN
             SELECT DISTINCT gigid FROM act_gig WHERE actid = NEW.actid
         LOOP
@@ -275,6 +311,7 @@ BEGIN
         END LOOP;
         RETURN NULL;
     ELSIF TG_TABLE_NAME = 'venue' THEN
+        -- A capacity change may invalidate ticket sales at gigs using this venue.
         FOR affected_gigid IN
             SELECT gigid FROM gig WHERE venueid = NEW.venueid
         LOOP
@@ -283,6 +320,8 @@ BEGIN
         RETURN NULL;
     END IF;
 
+    -- Retrieve the affected gig IDs from OLD and NEW when available.
+    -- INSERT has no old row and DELETE has no new row.
     IF TG_OP <> 'INSERT' THEN
         old_gigid := OLD.gigid;
     END IF;
@@ -290,12 +329,14 @@ BEGIN
         new_gigid := NEW.gigid;
     END IF;
 
-    -- A moved row can affect both its original and its new gig.
+    -- Revalidate both gigs if a row moves between them.
+    -- DISTINCT avoids validating the same gig twice for one row change.
     FOR affected_gigid IN
         SELECT DISTINCT id
         FROM (VALUES (old_gigid), (new_gigid)) AS affected(id)
         WHERE id IS NOT NULL
     LOOP
+        -- Run only the validators relevant to the table that changed.
         IF TG_TABLE_NAME IN ('gig', 'act_gig') THEN
             PERFORM validate_gig_schedule(affected_gigid);
         END IF;
@@ -308,30 +349,35 @@ END;
 $$;
 
 -- Defer cross-table checks until multi-step operations are complete.
+-- Changes to a gig can affect both its schedule and ticket validity.
 CREATE CONSTRAINT TRIGGER check_gig_integrity
 AFTER INSERT OR UPDATE OR DELETE ON gig
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION check_gig_change();
 
+-- Recheck scheduling rules whenever a performance is added, changed or removed.
 CREATE CONSTRAINT TRIGGER check_act_gig_integrity
 AFTER INSERT OR UPDATE OR DELETE ON act_gig
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION check_gig_change();
 
+-- Recheck ticket availability and purchased costs when advertised prices change.
 CREATE CONSTRAINT TRIGGER check_gig_ticket_integrity
 AFTER INSERT OR UPDATE OR DELETE ON gig_ticket
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION check_gig_change();
 
+-- Recheck capacity and ticket costs whenever a purchase changes.
 CREATE CONSTRAINT TRIGGER check_ticket_integrity
 AFTER INSERT OR UPDATE OR DELETE ON ticket
 DEFERRABLE INITIALLY DEFERRED
 FOR EACH ROW
 EXECUTE FUNCTION check_gig_change();
 
+-- Recheck affected gig schedules when an act's genre changes its possible curfew.
 CREATE CONSTRAINT TRIGGER check_act_genre_integrity
 AFTER UPDATE OF genre ON act
 DEFERRABLE INITIALLY DEFERRED
@@ -339,6 +385,7 @@ FOR EACH ROW
 WHEN (OLD.genre IS DISTINCT FROM NEW.genre)
 EXECUTE FUNCTION check_gig_change();
 
+-- Recheck ticket sales at affected gigs when venue capacity changes.
 CREATE CONSTRAINT TRIGGER check_venue_capacity_integrity
 AFTER UPDATE OF capacity ON venue
 DEFERRABLE INITIALLY DEFERRED
